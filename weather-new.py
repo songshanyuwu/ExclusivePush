@@ -377,8 +377,8 @@ def city_block_html(itboy: Optional[Dict], seniverse: Optional[Dict], city_label
         t_min, t_max = (min(vals), max(vals)) if vals else (0, 0)
         head = ('<tr style="color:#9aa0ad;font-size:10px">'
                 '<td>日期</td><td>天气</td>'
-                '<td style="width:26px">低温</td><td>温度区间</td>'
-                '<td style="width:26px">高温</td></tr>')
+                '<td>低温</td><td>温度区间</td>'
+                '<td>高温</td></tr>')
         rows = []
         for d in forecast:
             if d['today']:
@@ -397,7 +397,7 @@ def city_block_html(itboy: Optional[Dict], seniverse: Optional[Dict], city_label
         section_forecast = (
             _section_title('近期天气')
             + f'<table width="100%" cellpadding="5" cellspacing="0" border="0" '
-              f'style="font-size:11px;color:#4b5163;text-align:center;border-collapse:collapse">'
+              f'style="font-size:11px;color:#4b5163;text-align:center;border-collapse:collapse;white-space:nowrap">'
               f'{head}{"".join(rows)}</table>')
     else:
         section_forecast = _section_title('近期天气') + '<div style="color:#9aa0ad">暂无数据</div>'
