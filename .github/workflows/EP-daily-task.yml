@@ -34,8 +34,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WINDOW_GUARD: 'true' # 改成 'false' 关闭时间窗限制
-  DEDUP_GUARD: 'true' # 改成 'false' 关闭当天去重
+  WINDOW_GUARD: 'false' # 改成 'false' 关闭时间窗限制
+  DEDUP_GUARD: 'false' # 改成 'false' 关闭当天去重
 
 jobs:
   run-EP-tool:
