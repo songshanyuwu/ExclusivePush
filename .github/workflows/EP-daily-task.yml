@@ -138,7 +138,6 @@ jobs:
     - name: 'Working1'
       if: steps.window.outputs.ok == 'true' && steps.dedup.outputs.skip != 'true'
       env:
-        SENIVERSE_API_KEY: ${{ secrets.SENIVERSE_API_KEY }}
         PUSHPLUSSCKEY: ${{ secrets.PUSHPLUSSCKEY }}
         SERVERSCKEY: ${{ secrets.SERVERSCKEY }}
         COOLSCKEY: ${{ secrets.COOLSCKEY }}
