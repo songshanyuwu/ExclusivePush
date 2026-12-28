@@ -8,10 +8,10 @@
   2. 兼容：微信 WebView 只认内联样式。不使用 <style>、class、JS；表格布局为主、
      inline-block 兜底；不依赖 CSS 变量、媒体查询或动画。
   3. 体积：单条 PushPlus 内容 ≤ 20000 字符（留 300 安全余量）。用「外层继承 +
-     属性简写 + 共享标题」压缩重复样式，并保留按「生活指数条数 → 预报天数」逐级降级的超限保护。
-  4. 数据源：itboy（主，含多日预报/昨日/空气质量/湿度/风力）+ 心知天气（补充实况与生活指数）。
+     属性简写 + 共享标题」压缩重复样式，并按预报天数和贴士长度逐级缩短超限内容。
+  4. 数据源：Open-Meteo 为主，itboy 为备用；主源失败时自动回退。
 
-与旧版完全兼容：对外函数名、环境变量、推送通道、PREVIEW 预览模式、云函数入口均保留。
+保持现有推送通道、PREVIEW 预览模式和云函数入口。
 """
 
 import json
@@ -37,45 +37,31 @@ logger = logging.getLogger(__name__)
 PUSHPLUSSCKEY = os.environ.get('PUSHPLUSSCKEY')
 SERVERSCKEY = os.environ.get('SERVERSCKEY')
 
-# 心知天气（免费版）补充数据源，私钥从环境变量读取，切勿明文写入文件
-SENIVERSE_API_KEY = os.environ.get('SENIVERSE_API_KEY')
-
-# itboy 城市编码 -> 心知查询位置。蓬莱在心知免费版无权限(AP010006)，映射至烟台。
-SENIVERSE_CITY_MAP = {
-    '101120101': 'jinan',     # 济南
-    '101120504': 'yantai',    # 蓬莱（心知无该城市，用烟台）
-    '101121201': 'dongying',  # 东营
-    '101010300': 'beijing',   # 北京
-}
-
 DEFAULT_CITY_CODES = '101120101,101120504,101121201,101010300'
 # 预报展示天数上限（含昨天/今天/未来三天 = 5 行）
 MAX_FORECAST_DAYS = 5
-
-# 生活指数中文名 / 图标 / 展示优先级（免费版仅返回部分，按此顺序取前 N 个）
-SUGGESTION_NAMES = {
-    "car_washing": "洗车", "dressing": "穿衣", "comfort": "舒适度",
-    "sport": "运动", "uv": "紫外线", "travel": "旅游",
-    "fishing": "钓鱼", "air_pollution": "空气污染", "allergy": "过敏",
-    "umbrella": "雨伞", "flu": "感冒", "air_conditioner": "空调",
-    "sunscreen": "防晒", "makeup": "化妆", "traffic": "交通",
-    "spiritual": "心情",
+# 城市码映射到 Open-Meteo 地理编码名称；itboy 仍使用原城市码作备用查询。
+CITY_NAMES = {
+    '101120101': ('Jinan', '济南'),
+    # Open-Meteo's geocoder has same-name Penglai towns outside Shandong;
+    # the airport entry is its geocodable location for Penglai, Yantai.
+    '101120504': ('Penglai Airport', '蓬莱'),
+    '101121201': ('Dongying', '东营'),
+    '101010300': ('Beijing', '北京'),
 }
-SUGGESTION_EMOJI = {
-    "car_washing": "🚗", "dressing": "👕", "comfort": "😌",
-    "sport": "🏃", "uv": "☀️", "travel": "🧳",
-    "fishing": "🎣", "air_pollution": "🏭", "allergy": "🤧",
-    "umbrella": "☂️", "flu": "🤒", "air_conditioner": "❄️",
-    "sunscreen": "🧴", "makeup": "💄", "traffic": "🚦",
-    "spiritual": "💗",
-}
-SUGGESTION_PRIORITY = [
-    "dressing", "umbrella", "car_washing", "sport", "flu",
-    "uv", "comfort", "travel", "air_pollution", "allergy",
-    "traffic", "makeup", "sunscreen", "air_conditioner", "spiritual", "fishing",
-]
 
-# 复用一个会话：4 城 × (1 天气 + 3 心知) + 英语 = 17 次请求，keep-alive 省握手
+OPEN_METEO_GEOCODE_URL = 'https://geocoding-api.open-meteo.com/v1/search'
+OPEN_METEO_FORECAST_URL = 'https://api.open-meteo.com/v1/forecast'
+WMO_WEATHER_TEXT = {
+    0: '晴', 1: '基本晴', 2: '局部多云', 3: '阴',
+    45: '雾', 48: '雾凇', 51: '毛毛雨', 53: '毛毛雨', 55: '毛毛雨',
+    56: '冻毛毛雨', 57: '冻毛毛雨', 61: '小雨', 63: '中雨', 65: '大雨',
+    66: '冻雨', 67: '冻雨', 71: '小雪', 73: '中雪', 75: '大雪', 77: '雪粒',
+    80: '阵雨', 81: '阵雨', 82: '强阵雨', 85: '阵雪', 86: '强阵雪',
+    95: '雷雨', 96: '雷雨伴冰雹', 99: '强雷雨伴冰雹',
+}
+
+# 复用一个会话，减少多城市查询的连接开销。
 _SESSION = requests.Session()
 
 
@@ -85,15 +71,6 @@ def _weekday_cn(date_str: str) -> str:
     """'YYYY-MM-DD' -> '周二'，无法解析返回空串。"""
     try:
         return '周' + '一二三四五六日'[datetime.strptime(date_str, '%Y-%m-%d').weekday()]
-    except (ValueError, TypeError):
-        return ''
-
-
-def _md(date_str: str) -> str:
-    """'YYYY-MM-DD' -> '12月15日'，无法解析返回空串。"""
-    try:
-        dt = datetime.strptime(date_str, '%Y-%m-%d')
-        return f'{dt.month}月{dt.day}日'
     except (ValueError, TypeError):
         return ''
 
@@ -181,15 +158,127 @@ def _get_json(url: str, params: Optional[Dict] = None, timeout: int = 10):
         return None
 
 
-def fetch_weather(city_code: str) -> Optional[Dict]:
-    """获取单个城市天气（itboy 主数据源），失败返回 None。"""
+def _wind_direction(degrees) -> str:
+    """将 Open-Meteo 风向角度转换为中文 16 方位。"""
+    try:
+        directions = ['北', '北北东', '东北', '东东北', '东', '东东南', '东南', '南东南',
+                      '南', '南西南', '西南', '西西南', '西', '西西北', '西北', '北西北']
+        return directions[int((float(degrees) % 360 + 11.25) // 22.5) % 16]
+    except (TypeError, ValueError):
+        return ''
+
+
+def fetch_open_meteo(city_code: str) -> Optional[Dict]:
+    """查询 Open-Meteo，并转成脚本内部统一的天气结构。"""
+    city = CITY_NAMES.get(city_code)
+    if not city:
+        logger.warning(f'没有城市码映射，无法查询 Open-Meteo: {city_code}')
+        return None
+    query_name, city_cn = city
+    geo = _get_json(OPEN_METEO_GEOCODE_URL,
+                    {'name': query_name, 'count': 10, 'language': 'en', 'format': 'json'})
+    results = (geo or {}).get('results') or []
+    if not results:
+        logger.warning(f'Open-Meteo 地理编码无结果: {query_name}')
+        return None
+    expected_region = 'Beijing' if city_code == '101010300' else 'Shandong'
+    def in_expected_region(item: Dict) -> bool:
+        region = str(item.get('admin1') or '').casefold()
+        return region == expected_region.casefold() or (
+            expected_region == 'Beijing' and region.startswith('beijing')
+        )
+
+    loc = next((item for item in results
+                if item.get('country_code') == 'CN'
+                and in_expected_region(item)
+                and item.get('name', '').casefold() == query_name.casefold()), None)
+    if loc is None:
+        loc = next((item for item in results
+                    if item.get('country_code') == 'CN' and in_expected_region(item)), None)
+    if loc is None:
+        logger.warning(f'Open-Meteo 未找到预期省份/地区的城市: {query_name} ({expected_region})')
+        return None
+    if loc.get('latitude') is None or loc.get('longitude') is None:
+        logger.warning(f'Open-Meteo 地理编码缺少坐标: {query_name}')
+        return None
+
+    forecast = _get_json(OPEN_METEO_FORECAST_URL, {
+        'latitude': loc['latitude'],
+        'longitude': loc['longitude'],
+        'current': 'temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m',
+        'daily': 'weather_code,temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant',
+        'timezone': 'Asia/Shanghai',
+        'past_days': 1,
+        'forecast_days': 4,
+    }, timeout=15)
+    if not isinstance(forecast, dict):
+        return None
+
+    daily = forecast.get('daily') or {}
+    dates = daily.get('time') or []
+    highs = daily.get('temperature_2m_max') or []
+    lows = daily.get('temperature_2m_min') or []
+    codes = daily.get('weather_code') or []
+    if len(dates) < 2 or any(len(values) != len(dates) for values in (highs, lows, codes)):
+        logger.warning(f'Open-Meteo 逐日预报数据不完整: {city_code}')
+        return None
+
+    def daily_item(index: int) -> Dict:
+        code = int(codes[index])
+        high = round(float(highs[index]))
+        low = round(float(lows[index]))
+        speeds = daily.get('wind_speed_10m_max') or []
+        wind_dirs = daily.get('wind_direction_10m_dominant') or []
+        speed = round(float(speeds[index])) if index < len(speeds) and speeds[index] is not None else None
+        direction = _wind_direction(wind_dirs[index]) if index < len(wind_dirs) else ''
+        return {
+            'ymd': dates[index],
+            'type': WMO_WEATHER_TEXT.get(code, f'天气代码{code}'),
+            'high': f'高温 {high}℃',
+            'low': f'低温 {low}℃',
+            'fx': direction,
+            'fl': f'{speed} km/h' if speed is not None else '',
+        }
+
+    current = forecast.get('current') or {}
+    current_temp = current.get('temperature_2m')
+    humidity = current.get('relative_humidity_2m')
+    return {
+        '_source': 'Open-Meteo',
+        'cityInfo': {'parent': loc.get('admin1') or '中国', 'city': city_cn},
+        'data': {
+            'yesterday': daily_item(0),
+            'forecast': [daily_item(i) for i in range(1, len(dates))],
+            'temperature': f'{round(float(current_temp))}' if current_temp is not None else '',
+            'shidu': f'{humidity}%' if humidity is not None else '',
+        },
+    }
+
+
+def fetch_itboy(city_code: str) -> Optional[Dict]:
+    """查询 itboy 备用源，失败时返回 None。"""
     url = f'http://t.weather.itboy.net/api/weather/city/{city_code}'
     data = _get_json(url, timeout=15)
     if isinstance(data, dict) and data.get('status') == 200:
-        logger.info(f'获取成功: {city_code}')
+        data['_source'] = 'itboy（备用）'
+        logger.info(f'itboy 备用源获取成功: {city_code}')
         return data
-    logger.warning(f'itboy 返回异常: {city_code}')
+    logger.warning(f'itboy 备用源返回异常: {city_code}')
     return None
+
+
+def fetch_weather(city_code: str) -> Optional[Dict]:
+    """先查 Open-Meteo；请求失败或数据不完整时回退到 itboy。"""
+    try:
+        data = fetch_open_meteo(city_code)
+    except Exception as exc:
+        logger.warning(f'Open-Meteo 主源处理异常，准备切换到 itboy: {exc}')
+        data = None
+    if data:
+        logger.info(f'Open-Meteo 主源获取成功: {city_code}')
+        return data
+    logger.warning(f'Open-Meteo 主源不可用，切换到 itboy: {city_code}')
+    return fetch_itboy(city_code)
 
 
 def fetch_iciba() -> Optional[Dict]:
@@ -200,38 +289,6 @@ def fetch_iciba() -> Optional[Dict]:
         return data
     logger.warning('获取每日英语失败')
     return None
-
-
-def fetch_seniverse(location: str) -> Optional[Dict]:
-    """获取心知天气（免费版）：实况 + 3 天预报 + 生活指数。未配置/失败返回 None。"""
-    if not SENIVERSE_API_KEY:
-        logger.warning('未配置 SENIVERSE_API_KEY，跳过心知数据源')
-        return None
-    if not location:
-        return None
-    base = 'https://api.seniverse.com/v3'
-    common = {'key': SENIVERSE_API_KEY, 'location': location, 'language': 'zh-Hans', 'unit': 'c'}
-    payloads = [
-        _get_json(f'{base}/weather/now.json', common),
-        _get_json(f'{base}/weather/daily.json', {**common, 'days': 3}),
-        _get_json(f'{base}/life/suggestion.json', common),
-    ]
-    firsts = [((p or {}).get('results') or [None])[0] for p in payloads]
-    if not any(firsts):
-        logger.warning(f'心知天气无返回数据: {location}')
-        return None
-    result: Dict = {}
-    loc_name = next((x.get('location', {}).get('name') for x in firsts if x), None)
-    if loc_name:
-        result['location_name'] = loc_name
-    if firsts[0]:
-        result['now'] = firsts[0].get('now', {})
-    if firsts[1]:
-        result['daily'] = firsts[1].get('daily', [])
-    if firsts[2]:
-        result['suggestion'] = firsts[2].get('suggestion', {})
-    logger.info(f'心知天气获取成功: {location}')
-    return result
 
 
 # ==================== HTML 渲染 ====================
@@ -273,14 +330,14 @@ def _forecast_row(label: str, item: Dict, today: bool) -> Dict:
     }
 
 
-def _build_forecast(itboy: Optional[Dict], seniverse: Optional[Dict], n_days: int) -> List[Dict]:
+def _build_forecast(weather: Optional[Dict], n_days: int) -> List[Dict]:
     """构建近期天气行：昨天 / 今天 / 明天 / 后天 / 大后天。
 
-    优先 itboy（forecast[0] 即今天）；itboy 数据不足时用心知 daily 兜底。
+    数据来自主源或已自动回退的备用源。
     返回 [{'label','type','emoji','high','low','today'}, ...]，最多 n_days 行。
     """
     out: List[Dict] = []
-    wd = (itboy.get('data') or {}) if isinstance(itboy, Dict) else {}
+    wd = (weather.get('data') or {}) if isinstance(weather, Dict) else {}
     fc = wd.get('forecast') or []
     yest = wd.get('yesterday') or {}
     labels = ['今天', '明天', '后天', '大后天']
@@ -290,35 +347,20 @@ def _build_forecast(itboy: Optional[Dict], seniverse: Optional[Dict], n_days: in
     for i, item in enumerate(fc[:4]):
         out.append(_forecast_row(labels[i], item, today=(i == 0)))
 
-    # itboy 数据不足时，用心知 daily 补足后续天数
-    if len(out) < n_days and isinstance(seniverse, Dict):
-        for d in (seniverse.get('daily') or []):
-            if len(out) >= n_days:
-                break
-            date = d.get('date', '')
-            out.append({
-                'label': _weekday_cn(date) or _md(date) or date,
-                'type': d.get('text_day', ''),
-                'emoji': cond_emoji(d.get('text_day', '')),
-                'high': _temp_num(d.get('high', '')),
-                'low': _temp_num(d.get('low', '')),
-                'today': len(out) == 0,
-            })
-
     return out[:n_days]
 
 
-def city_block_html(itboy: Optional[Dict], seniverse: Optional[Dict], city_label: str,
-                    n_sug: int = 4, n_days: int = MAX_FORECAST_DAYS,
+def city_block_html(weather: Optional[Dict], city_label: str,
+                    n_days: int = MAX_FORECAST_DAYS,
                     notice_max: Optional[int] = None) -> str:
-    """单城市卡片：天气渐变 Hero + 近期天气表（含温度区间条）+ 贴士 + 生活指数。
+    """单城市卡片：天气渐变 Hero + 近期天气表 + 贴士。
 
-    n_sug：生活指数条数（0 表示不展示）；n_days：预报行数上限；
+    n_days：预报行数上限；
     notice_max：贴士文案字符上限（None 不限制，0 不展示），用于极端超限的末级降级。
     """
-    ib_ok = isinstance(itboy, Dict) and bool(itboy)
-    city_info = itboy.get('cityInfo', {}) if ib_ok else {}
-    wd = (itboy.get('data') or {}) if ib_ok else {}
+    ib_ok = isinstance(weather, Dict) and bool(weather)
+    city_info = weather.get('cityInfo', {}) if ib_ok else {}
+    wd = (weather.get('data') or {}) if ib_ok else {}
     fc = wd.get('forecast') or []
     today = fc[0] if fc else {}
 
@@ -332,18 +374,15 @@ def city_block_html(itboy: Optional[Dict], seniverse: Optional[Dict], city_label
     if notice_max is not None and len(notice) > notice_max:
         notice = (notice[:notice_max] + '…') if notice_max > 0 else ''
 
-    sx_now = seniverse.get('now') if isinstance(seniverse, Dict) else None
-    sx_temp = sx_now.get('temperature') if isinstance(sx_now, Dict) else None
-
     # Hero 渐变：按天气类型着色
     gs, ge = weather_theme(t_type)
     hero_bg = f'linear-gradient(135deg,{gs} 0%,{ge} 100%)'
 
-    # 大温度：优先心知实况；无心知时用 itboy 今日最高温兜底
-    live = sx_temp is not None
-    hero_temp = sx_temp if live else _temp_num(today.get('high', '') if ib_ok else '')
+    # Open-Meteo 提供当前温度；itboy 备用源使用今日最高温兜底。
+    current_temp = wd.get('temperature') if ib_ok else None
+    hero_temp = current_temp if current_temp not in (None, '') else _temp_num(today.get('high', '') if ib_ok else '')
     hero_temp = hero_temp if hero_temp != '' else '—'
-    live_html = '<div style="font-size:10px;opacity:.8;margin-top:3px">实况</div>' if live else ''
+    live_html = '<div style="font-size:10px;opacity:.8;margin-top:3px">当前气温</div>' if current_temp not in (None, '') else ''
 
     meta_items = []
     if fx or fl:
@@ -352,6 +391,9 @@ def city_block_html(itboy: Optional[Dict], seniverse: Optional[Dict], city_label
         meta_items.append(f'💧 湿度 {shidu}')
     if quality:
         meta_items.append(f'🌫️ {quality}')
+    source = weather.get('_source', '') if ib_ok else ''
+    if source:
+        meta_items.append(f'数据源 {source}')
     meta = ' · '.join(meta_items) or '数据获取中…'
 
     # ---------- Hero：左侧城市与天气，右侧大温度 ----------
@@ -371,7 +413,7 @@ def city_block_html(itboy: Optional[Dict], seniverse: Optional[Dict], city_label
         f'</div>')
 
     # ---------- 近期天气表：日期 / 天气 / 低温 / 温度区间条 / 高温 ----------
-    forecast = _build_forecast(itboy, seniverse, n_days)
+    forecast = _build_forecast(weather, n_days)
     if forecast:
         vals = [v for d in forecast for v in (_to_int(d['high']), _to_int(d['low'])) if v is not None]
         t_min, t_max = (min(vals), max(vals)) if vals else (0, 0)
@@ -408,31 +450,8 @@ def city_block_html(itboy: Optional[Dict], seniverse: Optional[Dict], city_label
         notice_html = (f'<div style="margin-top:8px;padding:7px 10px;background:#fff6e8;'
                        f'border-radius:10px;color:#b45309;line-height:1.5">💡 {notice}</div>')
 
-    # ---------- 生活指数（胶囊标签，按优先级取前 n_sug 个）----------
-    sx_sug = seniverse.get('suggestion') if isinstance(seniverse, Dict) else None
-    sug_html = ''
-    if isinstance(sx_sug, Dict) and n_sug > 0:
-        ordered = sorted(sx_sug.keys(),
-                         key=lambda k: SUGGESTION_PRIORITY.index(k) if k in SUGGESTION_PRIORITY else 999)
-        chips = []
-        for key in ordered:
-            if len(chips) >= n_sug:
-                break
-            val = sx_sug[key]
-            brief = val.get('brief', '') if isinstance(val, Dict) else ''
-            if not brief:
-                continue
-            chips.append(
-                f'<span style="display:inline-block;margin:0 4px 4px 0;padding:2px 7px;'
-                f'background:#edf1fb;border-radius:8px;font-size:10px">'
-                f'{SUGGESTION_EMOJI.get(key, "•")} {SUGGESTION_NAMES.get(key, key)}·{brief}</span>')
-        if chips:
-            sug_html = _section_title('生活指数') + '<div>' + ''.join(chips) + '</div>'
-    if not sug_html and n_sug > 0:
-        sug_html = _section_title('生活指数') + '<div style="color:#9aa0ad">暂无数据</div>'
-
     body = (f'<div style="background:#fff;padding:10px 14px 12px;font-size:11px;color:#4b5163;line-height:1.4">'
-            f'{section_forecast}{notice_html}{sug_html}</div>')
+            f'{section_forecast}{notice_html}</div>')
 
     return (f'<div style="background:#fff;border-radius:16px;overflow:hidden;'
             f'box-shadow:0 4px 14px rgba(20,30,60,.08);margin-bottom:12px">{hero}{body}</div>')
@@ -521,18 +540,17 @@ PUSH_CHAR_LIMIT = 20000
 CHAR_SAFE_MARGIN = 300
 
 
-def _compose(weather_results: List, seniverse_results: List, city_codes: List[str],
-             iciba_result: Optional[Dict], n_sug: int, n_days: int,
+def _compose(weather_results: List, city_codes: List[str],
+             iciba_result: Optional[Dict], n_days: int,
              notice_max: Optional[int] = None) -> str:
-    """按给定的「生活指数条数 / 预报天数 / 贴士上限」组装完整 HTML。"""
+    """按给定的预报天数与贴士上限组装完整 HTML。"""
     blocks = []
     for i, result in enumerate(weather_results):
         ci = result.get('cityInfo', {}) if isinstance(result, Dict) else {}
         city_label = f"{ci.get('parent', '')} {ci.get('city', '')}".strip() or city_codes[i]
         if not isinstance(result, Dict) or not result:
             logger.error(f'获取城市 {city_codes[i]} 天气失败')
-        blocks.append(city_block_html(result, seniverse_results[i], city_label,
-                                      n_sug, n_days, notice_max))
+        blocks.append(city_block_html(result, city_label, n_days, notice_max))
     return (f'<div style="background:#eef2f9;padding:12px;'
             f"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif\">"
             f'{header_html()}{"".join(blocks)}{iciba_to_html(iciba_result)}</div>')
@@ -548,33 +566,26 @@ def build_html() -> str:
     city_codes = [c.strip() for c in city_codes_str.split(',') if c.strip()]
     logger.info(f'将获取 {len(city_codes)} 个城市的天气: {city_codes}')
 
-    weather_results, seniverse_results = [], []
-    for code in city_codes:
-        weather_results.append(fetch_weather(code))
-        sen_loc = SENIVERSE_CITY_MAP.get(code)
-        seniverse_results.append(fetch_seniverse(sen_loc) if sen_loc else None)
+    weather_results = [fetch_weather(code) for code in city_codes]
 
     iciba_result = fetch_iciba()
 
-    # 降级阶梯：(生活指数条数, 预报天数, 贴士字符上限)，从最完整到最精简
+    # 超限时逐步缩短预报行数和贴士文案，确保不超过推送平台限制。
     ladder = [
-        (4, 5, None), (3, 5, None), (2, 5, None),
-        (0, 5, None), (0, 4, None), (0, 3, None), (0, 2, None),
-        (0, 2, 60), (0, 2, 0),
+        (5, None), (4, None), (3, None), (2, None),
+        (2, 60), (2, 0),
     ]
     budget = PUSH_CHAR_LIMIT - CHAR_SAFE_MARGIN
-    for n_sug, n_days, notice_max in ladder:
-        html = minify_html(_compose(weather_results, seniverse_results,
-                                    city_codes, iciba_result, n_sug, n_days, notice_max))
+    for n_days, notice_max in ladder:
+        html = minify_html(_compose(weather_results, city_codes,
+                                    iciba_result, n_days, notice_max))
         if len(html) <= budget:
-            if (n_sug, n_days, notice_max) != ladder[0]:
-                logger.warning(f'内容超限，已降级：生活指数={n_sug}条 预报={n_days}天 '
-                               f'贴士上限={notice_max}')
+            if (n_days, notice_max) != ladder[0]:
+                logger.warning(f'内容超限，已降级：预报={n_days}天 贴士上限={notice_max}')
             return html
     # 极端兜底：全部降级后仍超限，直接返回最小版本
     logger.error('内容严重超限，已降级至最小版本')
-    return minify_html(_compose(weather_results, seniverse_results,
-                                city_codes, iciba_result, 0, 2, 0))
+    return minify_html(_compose(weather_results, city_codes, iciba_result, 2, 0))
 
 
 def main():
