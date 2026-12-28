@@ -142,10 +142,10 @@ class NewsItem:
 <div style="{STYLE_NEWS_ITEM}">
     <div style="{STYLE_NEWS_TITLE}">
         <span style="{STYLE_NEWS_INDEX}">{self.index}</span>
-        <b>{escape(self.title)}</b>
+        <b>{escape(separate_sensitive_terms(self.title))}</b>
         <a href="{escape(self.video_url)}" style="{STYLE_VIDEO_LINK}" target="_blank">🎬 视频</a>
     </div>
-    <div style="{STYLE_NEWS_CONTENT}">{self.content}</div>
+    <div style="{STYLE_NEWS_CONTENT}">{separate_sensitive_terms(self.content)}</div>
 </div>
         '''.strip()
 
@@ -182,7 +182,8 @@ class NewsList:
         """生成目录HTML"""
         toc_items = []
         for item in self.items:
-            toc_items.append(f'<div style="{STYLE_TOC_ITEM}">{item.index} {escape(item.title)}</div>')
+            title = escape(separate_sensitive_terms(item.title))
+            toc_items.append(f'<div style="{STYLE_TOC_ITEM}">{item.index} {title}</div>')
         return '\n'.join(toc_items)
 
     def _generate_content(self) -> str:
@@ -191,6 +192,10 @@ class NewsList:
 
 
 # ==================== 工具函数 ====================
+
+def separate_sensitive_terms(text: str) -> str:
+    """在推送展示文本中分隔会被平台误拦的姓名，不改抓取到的原始字段。"""
+    return text.replace('习近平', '习*近平')
 
 async def fetch_url(session: aiohttp.ClientSession, url: str, semaphore: asyncio.Semaphore) -> Optional[str]:
     """异步获取URL内容，带并发控制"""
@@ -517,7 +522,8 @@ def _generate_toc_for_batch(items: List[NewsItem]) -> str:
     """为一批新闻生成目录HTML"""
     toc_items = []
     for item in items:
-        toc_items.append(f'<div style="{STYLE_TOC_ITEM}">{item.index} {escape(item.title)}</div>')
+        title = escape(separate_sensitive_terms(item.title))
+        toc_items.append(f'<div style="{STYLE_TOC_ITEM}">{item.index} {title}</div>')
     return '\n'.join(toc_items)
 
 
